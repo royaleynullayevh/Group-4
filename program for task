@@ -1,0 +1,657 @@
+from __future__ import annotations
+
+import argparse
+from copy import copy
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import mean_absolute_error, r2_score
+
+
+COLUMNS = ["bank", "mehsul_tipi", "muddet_ay", "illik_faiz", "min_mebleg"]
+PRODUCTS = {"kredit": "Kredit", "əmanət": "Əmanət"}
+
+
+def aylik_odenis(mebleg: float, illik_faiz: float, ay: int) -> float:
+    """Calculate fixed monthly annuity payment, with a zero-rate edge case."""
+    if mebleg < 0 or ay <= 0 or illik_faiz < 0:
+        raise ValueError("Məbləğ və faiz mənfi, müddət isə sıfırdan böyük olmalıdır.")
+    r = illik_faiz / 100 / 12
+    if r == 0:
+        return mebleg / ay
+    return mebleg * r / (1 - (1 + r) ** (-ay))
+
+
+def emanet_boyume(mebleg: float, illik_faiz: float, ay: int) -> float:
+    """Calculate a deposit's value after monthly compounding."""
+    if mebleg < 0 or ay < 0 or illik_faiz < 0:
+        raise ValueError("Məbləğ, müddət və faiz mənfi ola bilməz.")
+    r = illik_faiz / 100 / 12
+    for _ in range(ay):
+        mebleg = mebleg * (1 + r)
+    return mebleg
+
+
+def yoxla_melumat(ham: pd.DataFrame) -> dict:
+    """Return the requested initial data-quality checks."""
+    return {
+        "shape": ham.shape,
+        "dtypes": ham.dtypes.astype(str),
+        "missing": ham.isna().sum(),
+        "duplicates": int(ham.duplicated().sum()),
+        "product_types": ham["mehsul_tipi"].unique().tolist(),
+        "rate_description": ham["illik_faiz"].describe(),
+    }
+
+
+def temizle_melumat(ham: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    """Normalize labels, fill the one missing minimum, and remove invalid rows."""
+    if not set(COLUMNS).issubset(ham.columns):
+        missing_columns = sorted(set(COLUMNS) - set(ham.columns))
+        raise ValueError(f"CSV-də tələb olunan sütun(lar) yoxdur: {missing_columns}")
+
+    data = ham[COLUMNS].copy()
+    data["bank"] = data["bank"].astype("string").str.strip()
+    normalized_type = data["mehsul_tipi"].astype("string").str.strip().str.casefold()
+    data["mehsul_tipi"] = normalized_type.map(PRODUCTS)
+
+    for column in ["muddet_ay", "illik_faiz", "min_mebleg"]:
+        data[column] = pd.to_numeric(data[column], errors="coerce")
+
+    unknown_types = data["mehsul_tipi"].isna()
+    if unknown_types.any():
+        values = ham.loc[unknown_types, "mehsul_tipi"].astype(str).unique().tolist()
+        raise ValueError(f"Tanınmayan məhsul tipi: {values}")
+
+    duplicate_count = int(data.duplicated().sum())
+    data = data.drop_duplicates().copy()
+
+    missing_minimums = int(data["min_mebleg"].isna().sum())
+    data["min_mebleg"] = data.groupby(["bank", "mehsul_tipi"])["min_mebleg"].transform(
+        lambda values: values.fillna(values.median())
+    )
+
+    invalid_rate_count = int(
+        ((data["illik_faiz"] < 0) | (data["illik_faiz"] > 100)).sum()
+    )
+    invalid_value = (
+        data["bank"].isna()
+        | data["mehsul_tipi"].isna()
+        | data["muddet_ay"].isna()
+        | data["illik_faiz"].isna()
+        | data["min_mebleg"].isna()
+        | (data["muddet_ay"] <= 0)
+        | (data["illik_faiz"] < 0)
+        | (data["illik_faiz"] > 100)
+        | (data["min_mebleg"] <= 0)
+    )
+
+    removed_count = int(invalid_value.sum())
+    data = data.loc[~invalid_value].copy()
+    data["muddet_ay"] = data["muddet_ay"].astype(int)
+    data["illik_faiz"] = data["illik_faiz"].astype(float)
+    data["min_mebleg"] = data["min_mebleg"].astype(float)
+    data = data.sort_values(
+        ["mehsul_tipi", "bank", "muddet_ay"]
+    ).reset_index(drop=True)
+
+    audit = {
+        "duplicates_removed": duplicate_count,
+        "minimums_filled": missing_minimums,
+        "invalid_rates_found": invalid_rate_count,
+        "invalid_rows_removed": removed_count,
+        "rows_after_cleaning": len(data),
+        "rows_by_product": data["mehsul_tipi"].value_counts().to_dict(),
+    }
+    return data, audit
+
+
+def tovsiye(data: pd.DataFrame, mebleg: float, tip: str, ay: int) -> dict:
+    """Return the most beneficial eligible offer at the exact requested term."""
+    normalized = PRODUCTS.get(tip.strip().casefold())
+    if normalized is None:
+        raise ValueError("tip 'Kredit' və ya 'Əmanət' olmalıdır.")
+
+    offers = data.loc[
+        (data["mehsul_tipi"] == normalized)
+        & (data["muddet_ay"] == ay)
+        & (data["min_mebleg"] <= mebleg)
+    ].copy()
+
+    if offers.empty:
+        raise ValueError(
+            f"{ay} ay üçün məbləğ şərtinə uyğun {normalized} təklifi yoxdur."
+        )
+
+    if normalized == "Kredit":
+        offers["ayliq_odenis"] = offers.apply(
+            lambda row: aylik_odenis(mebleg, row["illik_faiz"], ay), axis=1
+        )
+        offers["umumi_artiq_odenis"] = offers["ayliq_odenis"] * ay - mebleg
+        return offers.sort_values(
+            ["ayliq_odenis", "bank"]
+        ).iloc[0].to_dict()
+
+    offers["yekun_mebleg"] = offers["illik_faiz"].map(
+        lambda rate: emanet_boyume(mebleg, rate, ay)
+    )
+    offers["qazanc"] = offers["yekun_mebleg"] - mebleg
+    return offers.sort_values(
+        ["qazanc", "bank"], ascending=[False, True]
+    ).iloc[0].to_dict()
+
+
+def kredit_muqayise(
+    data: pd.DataFrame, mebleg: float = 5000, ay: int = 24
+) -> pd.DataFrame:
+    offers = data.loc[
+        (data["mehsul_tipi"] == "Kredit")
+        & (data["muddet_ay"] == ay)
+        & (data["min_mebleg"] <= mebleg)
+    ].copy()
+
+    offers["ayliq_odenis"] = offers["illik_faiz"].map(
+        lambda rate: aylik_odenis(mebleg, rate, ay)
+    )
+    offers["umumi_artiq_odenis"] = offers["ayliq_odenis"] * ay - mebleg
+    offers["umumi_odenis"] = offers["ayliq_odenis"] * ay
+    return offers.sort_values("ayliq_odenis").reset_index(drop=True)
+
+
+def emanet_muqayise(
+    data: pd.DataFrame, mebleg: float = 3000, ay: int = 12
+) -> pd.DataFrame:
+    offers = data.loc[
+        (data["mehsul_tipi"] == "Əmanət")
+        & (data["muddet_ay"] == ay)
+        & (data["min_mebleg"] <= mebleg)
+    ].copy()
+
+    offers["yekun_mebleg"] = offers["illik_faiz"].map(
+        lambda rate: emanet_boyume(mebleg, rate, ay)
+    )
+    offers["qazanc"] = offers["yekun_mebleg"] - mebleg
+    return offers.sort_values(
+        "qazanc", ascending=False
+    ).reset_index(drop=True)
+
+
+def model_hesabat(data: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    rows = []
+    fitted_models = {}
+
+    for product in ["Kredit", "Əmanət"]:
+        subset = data.loc[data["mehsul_tipi"] == product].copy()
+        X = subset[["muddet_ay"]]
+        y = subset["illik_faiz"]
+
+        model = LinearRegression().fit(X, y)
+        prediction = model.predict(X)
+        baseline_prediction = np.full(len(y), y.mean())
+        fitted_models[product] = model
+
+        rows.append(
+            {
+                "Məhsul": product,
+                "Sətir sayı": len(subset),
+                "Müddət əmsalı (faiz bəndi/ay)": model.coef_[0],
+                "12 ay əlavə müddət (faiz bəndi)": model.coef_[0] * 12,
+                "Model MAE": mean_absolute_error(y, prediction),
+                "Model R²": r2_score(y, prediction),
+                "Baza MAE": mean_absolute_error(y, baseline_prediction),
+                "Baza R²": r2_score(y, baseline_prediction),
+                "Orta faiz (baza)": y.mean(),
+            }
+        )
+
+    bonus_rows = []
+    for product in ["Kredit", "Əmanət"]:
+        subset = data.loc[data["mehsul_tipi"] == product].copy()
+        features = pd.get_dummies(
+            subset[["muddet_ay", "bank"]],
+            columns=["bank"],
+            dtype=float,
+        )
+        target = subset["illik_faiz"]
+
+        model = LinearRegression().fit(features, target)
+        prediction = model.predict(features)
+
+        bonus_rows.append(
+            {
+                "Məhsul": product,
+                "Bank + müddət MAE": mean_absolute_error(target, prediction),
+                "Bank + müddət R²": r2_score(target, prediction),
+                "Müddət əmsalı (faiz bəndi/ay)": model.coef_[
+                    features.columns.get_loc("muddet_ay")
+                ],
+                "12 ay əlavə müddət (faiz bəndi)": model.coef_[
+                    features.columns.get_loc("muddet_ay")
+                ]
+                * 12,
+            }
+        )
+
+    return pd.DataFrame(rows), {
+        "models": fitted_models,
+        "bank_models": pd.DataFrame(bonus_rows),
+    }
+
+
+def qrafikler(data: pd.DataFrame, output_dir: Path) -> list[Path]:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    paths = []
+
+    settings = [
+        ("Kredit", "Kredit faizləri və müddət", "kredit_faizleri.png"),
+        ("Əmanət", "Əmanət faizləri və müddət", "emanet_faizleri.png"),
+    ]
+
+    for product, title, filename in settings:
+        subset = data.loc[data["mehsul_tipi"] == product]
+        pivot = subset.pivot(
+            index="muddet_ay",
+            columns="bank",
+            values="illik_faiz",
+        )
+
+        ax = pivot.plot(marker="o", figsize=(8, 4.5))
+        ax.set(title=title, xlabel="Müddət (ay)", ylabel="İllik faiz (%)")
+        ax.grid(True, alpha=0.25)
+        ax.legend(title="Bank")
+        plt.tight_layout()
+
+        path = output_dir / filename
+        plt.savefig(path, dpi=150)
+        plt.close()
+        paths.append(path)
+
+    credit_24 = data.loc[
+        (data["mehsul_tipi"] == "Kredit")
+        & (data["muddet_ay"] == 24)
+    ].sort_values("bank")
+
+    ax = credit_24.plot(
+        x="bank",
+        y="illik_faiz",
+        kind="bar",
+        legend=False,
+        figsize=(8, 4.5),
+        color="#6f42c1",
+    )
+    ax.set(
+        title="24 aylıq kredit faizləri",
+        xlabel="Bank",
+        ylabel="İllik faiz (%)",
+    )
+    ax.grid(axis="y", alpha=0.25)
+    plt.tight_layout()
+
+    path = output_dir / "24_ay_kredit_bar.png"
+    plt.savefig(path, dpi=150)
+    plt.close()
+    paths.append(path)
+    return paths
+
+
+def excel_hesabat(
+    clean: pd.DataFrame,
+    credits: pd.DataFrame,
+    deposits: pd.DataFrame,
+    model_metrics: pd.DataFrame,
+    bonus_metrics: pd.DataFrame,
+    output_path: Path,
+) -> None:
+    with pd.ExcelWriter(output_path, engine="openpyxl") as writer:
+        clean.to_excel(writer, sheet_name="Təmiz məlumat", index=False)
+
+        credit_rates = clean.loc[
+            clean["mehsul_tipi"] == "Kredit"
+        ].pivot(
+            index="muddet_ay",
+            columns="bank",
+            values="illik_faiz",
+        ).reset_index()
+        credit_rates.to_excel(
+            writer, sheet_name="Kredit faizləri", index=False
+        )
+
+        deposit_rates = clean.loc[
+            clean["mehsul_tipi"] == "Əmanət"
+        ].pivot(
+            index="muddet_ay",
+            columns="bank",
+            values="illik_faiz",
+        ).reset_index()
+        deposit_rates.to_excel(
+            writer, sheet_name="Əmanət faizləri", index=False
+        )
+
+        credits.to_excel(writer, sheet_name="Kredit müqayisəsi", index=False)
+        deposits.to_excel(writer, sheet_name="Əmanət müqayisəsi", index=False)
+        model_metrics.to_excel(writer, sheet_name="Model", index=False)
+        bonus_metrics.to_excel(
+            writer,
+            sheet_name="Model",
+            index=False,
+            startrow=len(model_metrics) + 3,
+        )
+
+        workbook = writer.book
+        from openpyxl.chart import BarChart, LineChart, Reference
+        from openpyxl.styles import Font, PatternFill
+
+        credit_sheet = workbook["Kredit faizləri"]
+        credit_sheet.freeze_panes = "B2"
+
+        line = LineChart()
+        line.title = "Kredit faizləri və müddət"
+        line.y_axis.title = "İllik faiz (%)"
+        line.x_axis.title = "Müddət (ay)"
+        line.add_data(
+            Reference(
+                credit_sheet,
+                min_col=2,
+                max_col=credit_sheet.max_column,
+                min_row=1,
+                max_row=credit_sheet.max_row,
+            ),
+            titles_from_data=True,
+        )
+        line.set_categories(
+            Reference(
+                credit_sheet,
+                min_col=1,
+                min_row=2,
+                max_row=credit_sheet.max_row,
+            )
+        )
+        credit_sheet.add_chart(line, "I2")
+
+        bar = BarChart()
+        bar.type = "col"
+        bar.title = "24 aylıq kredit faizləri"
+        bar.y_axis.title = "İllik faiz (%)"
+        bar.x_axis.title = "Bank"
+
+        # Bar chart üçün bank və faiz cədvəli.
+        bar_data_start = credit_sheet.max_row + 3
+        credit_sheet.cell(row=bar_data_start, column=1, value="Bank")
+        credit_sheet.cell(
+            row=bar_data_start,
+            column=2,
+            value="24 ay faiz (%)",
+        )
+
+        for offset, row in enumerate(
+            clean.loc[
+                (clean["mehsul_tipi"] == "Kredit")
+                & (clean["muddet_ay"] == 24)
+            ].sort_values("bank").itertuples(index=False),
+            start=1,
+        ):
+            credit_sheet.cell(
+                row=bar_data_start + offset,
+                column=1,
+                value=row.bank,
+            )
+            credit_sheet.cell(
+                row=bar_data_start + offset,
+                column=2,
+                value=row.illik_faiz,
+            )
+
+        bar.add_data(
+            Reference(
+                credit_sheet,
+                min_col=2,
+                min_row=bar_data_start,
+                max_row=bar_data_start + 6,
+            ),
+            titles_from_data=True,
+        )
+        bar.set_categories(
+            Reference(
+                credit_sheet,
+                min_col=1,
+                min_row=bar_data_start + 1,
+                max_row=bar_data_start + 6,
+            )
+        )
+        credit_sheet.add_chart(bar, "I20")
+
+        deposit_sheet = workbook["Əmanət faizləri"]
+        deposit_sheet.freeze_panes = "B2"
+
+        line = LineChart()
+        line.title = "Əmanət faizləri və müddət"
+        line.y_axis.title = "İllik faiz (%)"
+        line.x_axis.title = "Müddət (ay)"
+        line.add_data(
+            Reference(
+                deposit_sheet,
+                min_col=2,
+                max_col=deposit_sheet.max_column,
+                min_row=1,
+                max_row=deposit_sheet.max_row,
+            ),
+            titles_from_data=True,
+        )
+        line.set_categories(
+            Reference(
+                deposit_sheet,
+                min_col=1,
+                min_row=2,
+                max_row=deposit_sheet.max_row,
+            )
+        )
+        deposit_sheet.add_chart(line, "I2")
+
+        for sheet in workbook.worksheets:
+            sheet.freeze_panes = sheet.freeze_panes or "A2"
+            if sheet.max_row:
+                sheet.auto_filter.ref = sheet.dimensions
+
+            for cell in sheet[1]:
+                cell.font = copy(cell.font) + Font(
+                    bold=True,
+                    color="FFFFFF",
+                )
+                cell.fill = PatternFill(
+                    fill_type="solid",
+                    fgColor="172554",
+                )
+
+            for column_cells in sheet.columns:
+                letter = column_cells[0].column_letter
+                width = min(
+                    max(len(str(cell.value or "")) for cell in column_cells) + 2,
+                    32,
+                )
+                sheet.column_dimensions[letter].width = width
+
+
+def metn_hesabat(
+    raw: pd.DataFrame,
+    initial: dict,
+    audit: dict,
+    credit_comparison: pd.DataFrame,
+    deposit_comparison: pd.DataFrame,
+    model_metrics: pd.DataFrame,
+    bonus_metrics: pd.DataFrame,
+    report_path: Path,
+) -> None:
+    best_credit = credit_comparison.iloc[0]
+    best_deposit = deposit_comparison.iloc[0]
+    avg_stats = model_metrics.set_index("Məhsul")
+    bank_stats = bonus_metrics.set_index("Məhsul")
+
+    term_12 = aylik_odenis(5000, 10.5, 12)
+    term_48 = aylik_odenis(5000, 10.5, 48)
+    interest_12 = term_12 * 12 - 5000
+    interest_48 = term_48 * 48 - 5000
+
+    contents = [
+        "QRUP 4 — KREDİT VƏ ƏMANƏT MÜQAYİSƏSİ",
+        "",
+        f"1. Məqsəd və məlumat: {initial['shape'][0]} ilkin qeyd, "
+        "6 uydurma bank; rəqəmlər real banklara aid deyil və maliyyə "
+        "məsləhəti deyil.",
+        f"2. Yoxlama və təmizləmə: {audit['duplicates_removed']} təkrar "
+        "silindi; məhsul yazılışları normallaşdırıldı; "
+        f"{audit['minimums_filled']} boş minimum eyni bank/məhsulun "
+        "medianı ilə dolduruldu; {audit['invalid_rates_found']} "
+        "qeyri-real faizli sətir "
+        f"({audit['invalid_rows_removed']} sətir) çıxarıldı. "
+        f"Təmiz məlumat: {audit['rows_after_cleaning']} sətir; kredit "
+        f"{audit['rows_by_product'].get('Kredit', 0)}, əmanət "
+        f"{audit['rows_by_product'].get('Əmanət', 0)}.",
+        f"3. 5000 AZN, 24 ay kredit: ən aşağı aylıq ödəniş "
+        f"{best_credit['bank']} — illik {best_credit['illik_faiz']:.2f}%, "
+        f"ayda {best_credit['ayliq_odenis']:.2f} AZN, ümumi artıq ödəniş "
+        f"{best_credit['umumi_artiq_odenis']:.2f} AZN. Müqayisəyə yalnız "
+        "5000 AZN-i minimum şərtinə uyğun banklar daxildir.",
+        f"4. 3000 AZN, 12 ay əmanət: ən yüksək qazanc "
+        f"{best_deposit['bank']} — illik {best_deposit['illik_faiz']:.2f}%, "
+        f"qazanc {best_deposit['qazanc']:.2f} AZN, yekun məbləğ "
+        f"{best_deposit['yekun_mebleg']:.2f} AZN. Faiz aylıq "
+        "kapitallaşdırılıb.",
+        f"5. Müddət və ümumi xərc: eyni 10.5% illik faizdə 5000 AZN "
+        f"kreditin aylıq ödənişi 12 ayda {term_12:.2f} AZN, 48 ayda "
+        f"{term_48:.2f} AZN-dir; artıq ödəniş müvafiq olaraq "
+        f"{interest_12:.2f} və {interest_48:.2f} AZN olur. Müddət "
+        "uzandıqca aylıq ödəniş azalır, lakin ümumi faiz xərci artır.",
+        f"6. Sadə model (bütün təmiz sətirlər, təlim nəticələri): +12 ay "
+        f"kredit faizini "
+        f"{avg_stats.loc['Kredit', '12 ay əlavə müddət (faiz bəndi)']:+.3f}, "
+        f"əmanət faizini "
+        f"{avg_stats.loc['Əmanət', '12 ay əlavə müddət (faiz bəndi)']:+.3f} "
+        "faiz bəndi dəyişdirir. Kredit MAE/R² "
+        f"{avg_stats.loc['Kredit', 'Model MAE']:.3f}/"
+        f"{avg_stats.loc['Kredit', 'Model R²']:.3f} "
+        "(orta-faiz bazası MAE "
+        f"{avg_stats.loc['Kredit', 'Baza MAE']:.3f}); əmanət "
+        f"{avg_stats.loc['Əmanət', 'Model MAE']:.3f}/"
+        f"{avg_stats.loc['Əmanət', 'Model R²']:.3f} "
+        "(baza MAE "
+        f"{avg_stats.loc['Əmanət', 'Baza MAE']:.3f}). R²-nin aşağı "
+        "olması müddətin təkbaşına zəif izah verdiyini göstərir.",
+        f"7. Məhdudiyyətlər: təmiz sətirlər kredit/əmanət üçün "
+        f"{avg_stats.loc['Kredit', 'Sətir sayı']:.0f}/"
+        f"{avg_stats.loc['Əmanət', 'Sətir sayı']:.0f}; nümunə kiçikdir və "
+        "nəticələr ümumiləşdirilə bilməz. Bank one-hot əlavə ediləndə MAE "
+        f"kreditdə {avg_stats.loc['Kredit', 'Model MAE']:.3f}-dən "
+        f"{bank_stats.loc['Kredit', 'Bank + müddət MAE']:.3f}-ə, "
+        f"əmanətdə {avg_stats.loc['Əmanət', 'Model MAE']:.3f}-dən "
+        f"{bank_stats.loc['Əmanət', 'Bank + müddət MAE']:.3f}-ə düşür: "
+        "bank kimliyi əlavə izah verir, amma bu nümunə onun müddətdən "
+        "vacib olduğunu sübut etmir. Yüksək faizli əmanət hər müddət/"
+        "məbləğ üçün ən yaxşı deyil. Annuitet və aylıq kapitalizasiya "
+        "sadələşdirilib; komissiya, vergi, əlavə ödəniş və erkən bağlanma "
+        "nəzərə alınmayıb.",
+        "",
+        "İstifadə: Python kitabının 6–13, 17, 19, 21-ci fəsilləri; "
+        "pandas documentation (pandas.pydata.org); scikit-learn "
+        "LinearRegression documentation (scikit-learn.org).",
+        "AI alətindən istifadə: Copilot layihə kodunun ilkin qurulması, "
+        "təmizləmə və hesabatın avtomatlaşdırılmasında istifadə edilib; "
+        "nəticələr skriptlə hesablanıb.",
+    ]
+
+    report_path.write_text("\n".join(contents) + "\n", encoding="utf-8")
+
+
+def run_analysis(
+    csv_path: Path | str | None = None,
+    output_dir: Path | str | None = None,
+) -> dict:
+    project_dir = Path(__file__).resolve().parent
+    source = Path(csv_path) if csv_path else project_dir / "qrup4_banklar.csv"
+    destination = Path(output_dir) if output_dir else project_dir
+    destination.mkdir(parents=True, exist_ok=True)
+
+    raw = pd.read_csv(source)
+    initial = yoxla_melumat(raw)
+    clean, audit = temizle_melumat(raw)
+
+    clean.to_csv(
+        destination / "temiz_melumat.csv",
+        index=False,
+        encoding="utf-8-sig",
+    )
+
+    credits = kredit_muqayise(clean)
+    deposits = emanet_muqayise(clean)
+    metrics, model_info = model_hesabat(clean)
+    chart_paths = qrafikler(clean, destination / "qrafikler")
+
+    excel_hesabat(
+        clean,
+        credits,
+        deposits,
+        metrics,
+        model_info["bank_models"],
+        destination / "Qrup4_hesabat.xlsx",
+    )
+    metn_hesabat(
+        raw,
+        initial,
+        audit,
+        credits,
+        deposits,
+        metrics,
+        model_info["bank_models"],
+        destination / "Qrup4_1_sehife_hesabat.txt",
+    )
+
+    print(f"İlkin ölçü: {initial['shape']}; dublikat: {initial['duplicates']}")
+    print(f"Boş xanalar:\n{initial['missing']}")
+    print(f"Məhsul tipləri: {initial['product_types']}")
+    print(f"Faiz təsviri:\n{initial['rate_description']}")
+    print(f"Təmizləmə: {audit}")
+
+    print("\n5000 AZN / 24 ay kredit:")
+    print(
+        credits[
+            ["bank", "illik_faiz", "ayliq_odenis", "umumi_artiq_odenis"]
+        ].to_string(index=False)
+    )
+
+    print("\n3000 AZN / 12 ay əmanət:")
+    print(
+        deposits[
+            ["bank", "illik_faiz", "qazanc", "yekun_mebleg"]
+        ].to_string(index=False)
+    )
+
+    print("\nModel:")
+    print(metrics.to_string(index=False))
+    print(f"\nHesabat yaradıldı: {destination / 'Qrup4_hesabat.xlsx'}")
+
+    return {
+        "raw": raw,
+        "initial": initial,
+        "clean": clean,
+        "audit": audit,
+        "credits": credits,
+        "deposits": deposits,
+        "model_metrics": metrics,
+        "bank_model_metrics": model_info["bank_models"],
+        "charts": chart_paths,
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Qrup 4 bank təkliflərini təhlil et."
+    )
+    parser.add_argument("--csv", type=Path, help="Giriş CSV faylı")
+    parser.add_argument("--output", type=Path, help="Nəticə qovluğu")
+    arguments = parser.parse_args()
+    run_analysis(arguments.csv, arguments.output)
