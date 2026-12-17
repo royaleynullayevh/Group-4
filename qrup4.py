@@ -1,3 +1,6 @@
+
+Qrup4
+ · PY
 import argparse
 from pathlib import Path
 import matplotlib.pyplot as plt
@@ -16,7 +19,9 @@ def aylik_odenis(mebleg, faiz, ay):
     return mebleg / ay if r == 0 else mebleg * r / (1 - (1 + r) ** -ay)
 def emanet_boyume(mebleg, faiz, ay):
     if mebleg < 0 or ay < 0 or faiz < 0: raise ValueError("Məbləğ, müddət və faiz mənfi ola bilməz.")
-    return mebleg * (1 + faiz / 1200) ** ay
+    for _ in range(ay):
+        mebleg *= 1 + faiz / 1200
+    return mebleg
 def temizle_melumat(ham):
     if missing := sorted(set(COLUMNS) - set(ham.columns)): raise ValueError(f"CSV-də tələb olunan sütun(lar) yoxdur: {missing}")
     data = ham[COLUMNS].copy()
@@ -111,7 +116,7 @@ def metn_hesabat(total, audit, credits, deposits, metrics, bank_metrics, path):
     k, e = m.loc["Kredit"], m.loc["Əmanət"]
     p12, p48 = aylik_odenis(5000, 10.5, 12), aylik_odenis(5000, 10.5, 48)
     path.write_text(f"""QRUP 4 — KREDİT VƏ ƏMANƏT MÜQAYİSƏSİ
-
+ 
 1. Məqsəd və məlumat: {total} ilkin qeyd, 6 uydurma bank; rəqəmlər real banklara aid deyil və maliyyə məsləhəti deyil.
 2. Yoxlama və təmizləmə: {audit['duplicates_removed']} təkrar silindi; məhsul yazılışları normallaşdırıldı; {audit['minimums_filled']} boş minimum eyni bank/məhsulun medianı ilə dolduruldu; {audit['invalid_rates_found']} qeyri-real faizli sətir tapıldı, cəmi {audit['invalid_rows_removed']} yararsız sətir çıxarıldı. Təmiz məlumat: {audit['rows_after_cleaning']} sətir; kredit {count.get('Kredit', 0)}, əmanət {count.get('Əmanət', 0)}.
 3. 5000 AZN, 24 ay kredit: ən aşağı aylıq ödəniş {c['bank']} — illik {c['illik_faiz']:.2f}%, ayda {c['ayliq_odenis']:.2f} AZN, ümumi artıq ödəniş {c['umumi_artiq_odenis']:.2f} AZN. Müqayisəyə yalnız 5000 AZN-i minimum şərtinə uyğun banklar daxildir.
@@ -119,7 +124,7 @@ def metn_hesabat(total, audit, credits, deposits, metrics, bank_metrics, path):
 5. Müddət və ümumi xərc: eyni 10.5% illik faizdə 5000 AZN kreditin aylıq ödənişi 12 ayda {p12:.2f} AZN, 48 ayda {p48:.2f} AZN-dir; artıq ödəniş müvafiq olaraq {p12 * 12 - 5000:.2f} və {p48 * 48 - 5000:.2f} AZN olur. Müddət uzandıqca aylıq ödəniş azalır, lakin ümumi faiz xərci artır.
 6. Sadə model (bütün təmiz sətirlər, təlim nəticələri): +12 ay kredit faizini {k[TERM]:+.3f}, əmanət faizini {e[TERM]:+.3f} faiz bəndi dəyişdirir. Kredit MAE/R² {k['Model MAE']:.3f}/{k['Model R²']:.3f} (orta-faiz bazası MAE {k['Baza MAE']:.3f}); əmanət {e['Model MAE']:.3f}/{e['Model R²']:.3f} (baza MAE {e['Baza MAE']:.3f}). R²-nin aşağı olması müddətin təkbaşına zəif izah verdiyini göstərir.
 7. Məhdudiyyətlər: təmiz sətirlər kredit/əmanət üçün {k['Sətir sayı']:.0f}/{e['Sətir sayı']:.0f}; nümunə kiçikdir və nəticələr ümumiləşdirilə bilməz. Bank one-hot əlavə ediləndə MAE kreditdə {k['Model MAE']:.3f}-dən {b['Kredit']:.3f}-ə, əmanətdə {e['Model MAE']:.3f}-dən {b['Əmanət']:.3f}-ə düşür: bank kimliyi əlavə izah verir, amma bu nümunə onun müddətdən vacib olduğunu sübut etmir. Yüksək faizli əmanət hər müddət/məbləğ üçün ən yaxşı deyil. Annuitet və aylıq kapitalizasiya sadələşdirilib; komissiya, vergi, əlavə ödəniş və erkən bağlanma nəzərə alınmayıb.
-
+ 
 İstifadə: Python kitabının 6–13, 17, 19, 21-ci fəsilləri; pandas documentation (pandas.pydata.org); scikit-learn LinearRegression documentation (scikit-learn.org).
 AI alətindən istifadə: Copilot layihə kodunun ilkin qurulması, təmizləmə və hesabatın avtomatlaşdırılmasında istifadə edilib; nəticələr skriptlə hesablanıb.
 """, encoding="utf-8")
@@ -127,7 +132,7 @@ def run_analysis(csv_path=None, output_dir=None):
     here = Path(__file__).resolve().parent
     out = Path(output_dir) if output_dir else here
     out.mkdir(parents=True, exist_ok=True)
-    raw =pd.read_csv(csv_path or here / "qrup4_banklar.csv")
+    raw = pd.read_csv(csv_path or here / "qrup4_banklar.csv")
     clean, audit = temizle_melumat(raw)
     clean.to_csv(out / "temiz_melumat.csv", index=False, encoding="utf-8-sig")
     credits, deposits = muqayise(clean, "Kredit", 5000, 24), muqayise(clean, "Əmanət", 3000, 12)
@@ -135,6 +140,7 @@ def run_analysis(csv_path=None, output_dir=None):
     qrafikler(clean, out / "qrafikler")
     excel_hesabat(clean, credits, deposits, metrics, bank_metrics, out / "Qrup4_hesabat.xlsx")
     metn_hesabat(len(raw), audit, credits, deposits, metrics, bank_metrics, out / "Qrup4_1_sehife_hesabat.txt")
+    print(raw.dtypes, raw.isna().sum(), raw["illik_faiz"].describe(), raw["mehsul_tipi"].unique(), sep="\n")
     print(f"İlkin ölçü: {raw.shape}; dublikat: {raw.duplicated().sum()}; təmizləmə: {audit}")
     for title, df, cols in [("5000 AZN / 24 ay kredit", credits, ["ayliq_odenis", "umumi_artiq_odenis"]), ("3000 AZN / 12 ay əmanət", deposits, ["qazanc", "yekun_mebleg"])]:
         print(f"\n{title}:\n{df[['bank', 'illik_faiz', *cols]].to_string(index=False)}")
